@@ -142,9 +142,9 @@ def debug_log(msg: str):
 #  ПАРСИНГ ЛОГОВ MINECRAFT / VIMEWORLD
 # ═══════════════════════════════════════════════════════════
 #
-# Реальные форматы VimeWorld (Client-side лог):
+# Реальные форматы VimeWorld (лог):
 #
-# [16:57:50] [Client thread/INFO]: [CHAT] (Всем) player44873: лох
+# [16:57:50] [Client thread/INFO]: [CHAT] (Всем) player44873: ку
 # [10:16:47] [Client thread/INFO]: [CHAT] <yuw1> DevilHood ⭐: тут я отдыхаю
 # [10:23:04] [Client thread/INFO]: [CHAT] <Yosen> [Celestial] dabmod ☂ [#53]: мне 2
 # [12:34:56] [Client thread/INFO]: [CHAT] [VIP] Nick: message
@@ -153,7 +153,6 @@ def debug_log(msg: str):
 # Алгоритм двухэтапный:
 #  1. Извлечь время и всё после [CHAT]
 #  2. Из остатка распознать ник по строгому шаблону
-#
 
 # Все кодировки для попытки декода
 ENCODINGS = ["utf-8", "utf-8-sig", "cp1251", "cp866", "latin-1", "ascii"]
@@ -178,7 +177,7 @@ _RE_TIME_AND_CHAT = re.compile(
 # Шаг 2: разобрать часть после [CHAT]:
 #   (канал)?   <гильдия>?   [Теги]*   НИК   [необязательный мусор до :]   :   сообщение
 #
-# Ник VimeWorld: СТРОГО [A-Za-z0-9_], 2-32 символа (не содержит кириллицу, пробелы, эмодзи)
+# Ник VimeWorld: [A-Za-z0-9_]
 # После ника могут идти: пробел, эмодзи ⭐ ☂, [#53], пробелы — и потом ':'
 _RE_AFTER_CHAT = re.compile(
     r'^\s*'
@@ -541,7 +540,14 @@ class ModernChatModerator(tk.Tk):
 
     def reload_dictionaries(self):
         self.refresh_word_lists()
-        self._update_status("Словари обновлены", "success")
+        # Перезагружаем и датасет ИИ
+        try:
+            n = self.ai.reload()
+            self._update_status(f"Словари обновлены, ИИ: {n} примеров", "success")
+        except Exception as e:
+            debug_log(f"Ошибка перезагрузки ИИ: {e}")
+            self._update_status("Словари обновлены", "success")
+        self._update_dict_stats()
 
     # ────────────────────────────────────────────
     # Тема
@@ -716,6 +722,9 @@ class ModernChatModerator(tk.Tk):
         )
         self._ai_toggle_btn.pack(side="right")
 
+        TileButton(parent, "Обучить ИИ", "Управление датасетом",
+                   self.open_ai_trainer, self.C, "🧠", self.C["purple"]).pack(fill="x", pady=3)
+
         # Статистика словарей
         section("Статистика")
         self._dict_stats_frame = tk.Frame(parent, bg=self.C["panel2"],
@@ -867,22 +876,22 @@ class ModernChatModerator(tk.Tk):
         )
         self.info_label.pack(side="left", padx=14)
 
-        # Обучение ИИ
+        # Быстрое обучение ИИ по выбранной строке таблицы
         train_frame = tk.Frame(bar, bg=self.C["panel"])
         train_frame.pack(side="right", padx=10)
 
-        tk.Label(train_frame, text="Обучить ИИ:",
+        tk.Label(train_frame, text="Быстро обучить:",
                  font=("Segoe UI", 8),
                  bg=self.C["panel"], fg=self.C["text_dim"]).pack(side="left", padx=4)
 
         for label, text, color_key in [
-            ("ok",  "✓ Норма",  "success"),
-            ("mat", "✗ Мат",    "error"),
-            ("osk", "! Оскорб", "warning"),
-            ("sus", "? Подозр", "purple"),
+            ("ok",  "Норма",  "success"),
+            ("mat", "Мат",    "error"),
+            ("osk", "Оскорб", "warning"),
+            ("sus", "Подозр", "purple"),
         ]:
             color = self.C[color_key]
-            btn = tk.Button(
+            tk.Button(
                 train_frame, text=text,
                 command=lambda l=label: self._train_selected(l),
                 bg=color, fg="white", bd=0,
@@ -891,8 +900,7 @@ class ModernChatModerator(tk.Tk):
                 cursor="hand2",
                 activebackground=color, activeforeground="white",
                 relief="flat",
-            )
-            btn.pack(side="left", padx=2)
+            ).pack(side="left", padx=2)
 
     # ────────────────────────────────────────────
     # Сортировка таблицы
@@ -1069,6 +1077,7 @@ class ModernChatModerator(tk.Tk):
         debug_log(f"ИИ {'включён' if new_val else 'выключен'}")
 
     def _train_selected(self, label: str):
+        """Быстрое обучение по выбранной строке таблицы."""
         sel = self.tree.selection()
         if not sel:
             messagebox.showinfo("Обучение ИИ", "Выделите строку в таблице.")
@@ -1079,10 +1088,220 @@ class ModernChatModerator(tk.Tk):
         msg = row[3]
         try:
             self.ai.add_example(label, msg)
-            self._update_status("Пример добавлен в ИИ", "purple")
-            self.info_label.config(text=f"📊 ИИ обучен: [{label}] {msg[:40]}...", fg=self.C["text"])
+            names = {"ok": "Норма", "mat": "Мат", "osk": "Оскорбление", "sus": "Подозрительное"}
+            self._update_status(f"ИИ: добавлено [{names.get(label, label)}]", "purple")
+            self.info_label.config(
+                text=f"ИИ обучен [{label}]: {msg[:60]}",
+                fg=self.C["text"]
+            )
+            debug_log(f"ИИ обучение: [{label}] {msg[:80]}")
         except Exception as e:
             messagebox.showerror("Ошибка", str(e))
+
+    def open_ai_trainer(self):
+        """Полноценное окно управления обучением ИИ."""
+        win = tk.Toplevel(self)
+        win.title("Обучение ИИ-фильтра")
+        win.geometry("860x640")
+        win.configure(bg=self.C["bg"])
+        win.grab_set()
+        win.resizable(True, True)
+
+        C = self.C
+
+        # ── Заголовок ──
+        hdr = tk.Frame(win, bg=C["panel"],
+                       highlightthickness=1, highlightbackground=C["border"])
+        hdr.pack(fill="x", padx=10, pady=(10, 0))
+
+        tk.Label(hdr, text="Обучение ИИ-фильтра",
+                 font=("Segoe UI", 13, "bold"),
+                 bg=C["panel"], fg=C["text"]).pack(side="left", padx=14, pady=10)
+
+        self._ai_stats_lbl = tk.Label(hdr, text="",
+                                      font=("Segoe UI", 9),
+                                      bg=C["panel"], fg=C["text_secondary"])
+        self._ai_stats_lbl.pack(side="right", padx=14)
+
+        def refresh_stats():
+            stats = self.ai.get_stats()
+            self._ai_stats_lbl.config(
+                text="  |  ".join(f"{l}: {n}" for l, n in stats.items())
+            )
+
+        refresh_stats()
+
+        # ── Тело ──
+        body = tk.Frame(win, bg=C["bg"])
+        body.pack(fill="both", expand=True, padx=10, pady=8)
+
+        # ─ Левая панель: ввод ─
+        left = tk.Frame(body, bg=C["panel"],
+                        highlightthickness=1, highlightbackground=C["border"],
+                        width=330)
+        left.pack(side="left", fill="y", padx=(0, 8))
+        left.pack_propagate(False)
+
+        tk.Label(left, text="ДОБАВИТЬ ПРИМЕР",
+                 font=("Segoe UI", 8, "bold"),
+                 bg=C["panel"], fg=C["text_dim"]).pack(anchor="w", padx=14, pady=(12, 2))
+
+        tk.Label(left, text="Текст сообщения:",
+                 font=("Segoe UI", 9), bg=C["panel"],
+                 fg=C["text_secondary"]).pack(anchor="w", padx=14)
+
+        text_box = tk.Text(
+            left, height=5,
+            bg=C["panel_light"], fg=C["text"],
+            insertbackground=C["text"],
+            font=("Consolas", 10), bd=0, relief="flat", wrap="word"
+        )
+        text_box.pack(fill="x", padx=14, pady=(2, 8))
+
+        # Подставить из выбранной строки
+        sel = self.tree.selection()
+        if sel:
+            row = self.tree.item(sel[0], "values")
+            if len(row) >= 4:
+                text_box.insert("1.0", row[3])
+
+        tk.Label(left, text="Категория:",
+                 font=("Segoe UI", 9), bg=C["panel"],
+                 fg=C["text_secondary"]).pack(anchor="w", padx=14)
+
+        label_var = tk.StringVar(value="mat")
+        cats = [
+            ("mat", "Мат",              C["error"]),
+            ("osk", "Оскорбление",      C["warning"]),
+            ("sus", "Подозрительное",   C["purple"]),
+            ("ok",  "Норма (не нарушение)", C["success"]),
+        ]
+        for val, name, color in cats:
+            tk.Radiobutton(
+                left, text=name, variable=label_var, value=val,
+                bg=C["panel"], fg=color, selectcolor=C["panel"],
+                activebackground=C["panel"], activeforeground=color,
+                font=("Segoe UI", 10), cursor="hand2",
+            ).pack(anchor="w", padx=22, pady=3)
+
+        result_lbl = tk.Label(left, text="",
+                              font=("Segoe UI", 9, "italic"),
+                              bg=C["panel"], fg=C["success"],
+                              wraplength=280, justify="left")
+        result_lbl.pack(anchor="w", padx=14, pady=(4, 0))
+
+        def do_add():
+            txt = text_box.get("1.0", "end").strip()
+            lbl = label_var.get()
+            if not txt:
+                result_lbl.config(text="Введите текст!", fg=C["error"])
+                return
+            try:
+                self.ai.add_example(lbl, txt)
+                text_box.delete("1.0", "end")
+                result_lbl.config(text=f"Добавлено в [{lbl}]: {txt[:40]}", fg=C["success"])
+                refresh_stats()
+                refresh_list()
+                debug_log(f"ИИ обучение (окно): [{lbl}] {txt[:80]}")
+            except Exception as e:
+                result_lbl.config(text=str(e), fg=C["error"])
+
+        tk.Button(
+            left, text="Добавить пример",
+            command=do_add,
+            bg=C["accent"], fg="white", bd=0,
+            padx=14, pady=8,
+            font=("Segoe UI", 10, "bold"),
+            cursor="hand2", relief="flat",
+            activebackground=C["accent2"], activeforeground="white",
+        ).pack(fill="x", padx=14, pady=(10, 4))
+
+        tk.Label(
+            left,
+            text="Советы:\n  Добавляй конкретные слова и фразы\n  Вариации: пиздец, пиздэц, пздц\n  Больше примеров = точнее ИИ\n  Норма = исправить ложное срабатывание",
+            font=("Segoe UI", 8),
+            bg=C["panel"], fg=C["text_dim"],
+            justify="left", anchor="w"
+        ).pack(anchor="w", padx=14, pady=(8, 0))
+
+        # ─ Правая панель: список ─
+        right_panel = tk.Frame(body, bg=C["panel"],
+                               highlightthickness=1, highlightbackground=C["border"])
+        right_panel.pack(side="left", fill="both", expand=True)
+
+        tk.Label(right_panel, text="ПРИМЕРЫ В ДАТАСЕТЕ",
+                 font=("Segoe UI", 8, "bold"),
+                 bg=C["panel"], fg=C["text_dim"]).pack(anchor="w", padx=14, pady=(12, 2))
+
+        filter_var = tk.StringVar(value="mat")
+        filter_row = tk.Frame(right_panel, bg=C["panel"])
+        filter_row.pack(fill="x", padx=14, pady=(0, 6))
+
+        def refresh_list(*_):
+            lbl = filter_var.get()
+            listbox.delete(0, "end")
+            examples = self.ai.get_examples(lbl, limit=300)
+            for orig, _ in reversed(examples):
+                listbox.insert("end", orig)
+            count_lbl.config(text=f"{len(examples)} примеров")
+
+        for val, name, color in cats:
+            tk.Radiobutton(
+                filter_row, text=name, variable=filter_var, value=val,
+                command=refresh_list,
+                bg=C["panel"], fg=color, selectcolor=C["panel"],
+                activebackground=C["panel"],
+                font=("Segoe UI", 8), cursor="hand2",
+            ).pack(side="left", padx=3)
+
+        count_lbl = tk.Label(right_panel, text="",
+                             font=("Segoe UI", 8),
+                             bg=C["panel"], fg=C["text_secondary"])
+        count_lbl.pack(anchor="e", padx=14)
+
+        lb_frame = tk.Frame(right_panel, bg=C["bg"])
+        lb_frame.pack(fill="both", expand=True, padx=14, pady=(0, 6))
+
+        sb = tk.Scrollbar(lb_frame, bg=C["panel_light"])
+        sb.pack(side="right", fill="y")
+
+        listbox = tk.Listbox(
+            lb_frame,
+            bg=C["panel_light"], fg=C["text"],
+            selectbackground=C["select"],
+            font=("Consolas", 10), bd=0, relief="flat",
+            yscrollcommand=sb.set,
+        )
+        listbox.pack(fill="both", expand=True)
+        sb.config(command=listbox.yview)
+
+        def do_delete():
+            sel_idx = listbox.curselection()
+            if not sel_idx:
+                messagebox.showinfo("Удаление", "Выделите строку для удаления.", parent=win)
+                return
+            lbl = filter_var.get()
+            orig = listbox.get(sel_idx[0])
+            msg_del = f"Удалить пример:\n{orig}"
+            if messagebox.askyesno("Удалить?", msg_del, parent=win):
+                ok = self.ai.remove_example(lbl, orig)
+                if ok:
+                    refresh_stats()
+                    refresh_list()
+                    result_lbl.config(text=f"Удалено: {orig[:40]}", fg=C["warning"])
+                else:
+                    messagebox.showerror("Ошибка", "Не удалось удалить", parent=win)
+
+        tk.Button(
+            right_panel, text="Удалить выбранное",
+            command=do_delete,
+            bg=C["error"], fg="white", bd=0,
+            padx=8, pady=5,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2", relief="flat",
+        ).pack(padx=14, pady=(0, 10))
+
+        refresh_list()
 
     # ────────────────────────────────────────────
     # Чтение лога
