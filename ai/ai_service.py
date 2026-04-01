@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-AIService — улучшенный локальный ИИ-слой для ChatModerator.
-Многоуровневая фильтрация: морфология, транслит, l33t, ngrams, контекст.
+AIService - мощный локальный ИИ 
+- dataset.csv: любой разделитель (; или ,), любая кодировка
+- Нормализация: unicode, l33t, транслит, дубли, разделители между буквами
+- Скоринг: прямое вхождение + trigrams + bigrams + SequenceMatcher
+- Обучение в реальном времени + управление примерами
 """
 
 import threading
@@ -13,308 +16,294 @@ from pathlib import Path
 from difflib import SequenceMatcher
 import sys
 
-@dataclass
-class AIPrediction:
-    label: str          # "ok" | "mat" | "osk" | "sus"
-    confidence: float
+# ──────────────────────────────────────────────────────────
+#  Таблицы замен
+# ──────────────────────────────────────────────────────────
 
-
-# ===== Таблицы замен для обхода фильтров =====
-
-# Транслит латиница → кириллица
-TRANSLIT_TABLE = str.maketrans({
+_TR_LOOK = str.maketrans({
+    '0': 'о', '3': 'з', '4': 'ч', '6': 'б', '1': 'и',
+    '@': 'а', '$': 'с', '!': 'и', '|': 'и',
+})
+_TR_LEET = str.maketrans({
+    '0': 'o', '1': 'l', '3': 'e', '4': 'a', '5': 's',
+    '6': 'g', '7': 't', '8': 'b', '@': 'a', '$': 's',
+})
+_TR_LAT2CYR = str.maketrans({
     'a': 'а', 'b': 'б', 'v': 'в', 'g': 'г', 'd': 'д',
     'e': 'е', 'z': 'з', 'i': 'и', 'k': 'к', 'l': 'л',
     'm': 'м', 'n': 'н', 'o': 'о', 'p': 'п', 'r': 'р',
     's': 'с', 't': 'т', 'u': 'у', 'f': 'ф', 'x': 'х',
-    'c': 'с', 'y': 'у', 'w': 'в', 'h': 'х', 'j': 'й',
-    'q': 'к',
+    'c': 'с', 'y': 'у', 'w': 'в', 'h': 'х', 'j': 'й', 'q': 'к',
 })
 
-# Визуально похожие символы → латиница/кириллица
-LOOKALIKE_TABLE = str.maketrans({
-    '0': 'о', '3': 'з', '4': 'а', '6': 'б', '1': 'и',
-    '@': 'а', '$': 'с', '!': 'и', '|': 'и',
-    # кириллица → латиница для нормализации
-    'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c',
-    'х': 'x', 'у': 'y', 'к': 'k', 'н': 'h', 'в': 'b',
-    'и': 'i', 'т': 't', 'м': 'm', 'л': 'l', 'ч': '4',
-})
-
-# l33tspeak
-LEET_TABLE = str.maketrans({
-    '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's',
-    '6': 'g', '7': 't', '8': 'b', '9': 'q', '@': 'a',
-    '$': 's', '!': 'i', '+': 't', '(': 'c',
-})
-
-# Похожие буквы кириллица ↔ латиница
-MIXED_SCRIPT = {
-    'а': 'a', 'е': 'e', 'о': 'o', 'р': 'p', 'с': 'c',
-    'х': 'x', 'у': 'y', 'в': 'b', 'н': 'h', 'и': 'i',
-    'т': 't', 'м': 'm', 'а': 'a', 'к': 'k',
-    'a': 'а', 'e': 'е', 'o': 'о', 'p': 'р', 'c': 'с',
-    'x': 'х', 'y': 'у', 'b': 'в', 'h': 'н',
-}
+ENCODINGS = ('utf-8-sig', 'utf-8', 'cp1251', 'cp866', 'latin-1')
 
 
-def _make_ngrams(text: str, n: int) -> set:
-    """Создать n-граммы из строки"""
+# ──────────────────────────────────────────────────────────
+#  Нормализация
+# ──────────────────────────────────────────────────────────
+
+def _read_file(path: Path) -> str:
+    for enc in ENCODINGS:
+        try:
+            return path.read_text(encoding=enc, errors='strict')
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return path.read_text(encoding='utf-8', errors='replace')
+
+
+def _normalize(s: str) -> str:
+    """Нормализует строку для нечёткого сравнения."""
+    if not s:
+        return ''
+    s = unicodedata.normalize('NFKC', s)
+    s = s.lower()
+    # убрать диакритику
+    s = ''.join(c for c in unicodedata.normalize('NFD', s)
+                if unicodedata.category(c) != 'Mn')
+    s = s.translate(_TR_LOOK)
+    s = s.translate(_TR_LEET)
+    # убрать разделители между буквами: п.и.з.д.а -> пизда
+    s = re.sub(r'(?<=[а-яёa-z])[\s\-_.,:;!?*+|/\\@#]+(?=[а-яёa-z])', '', s)
+    # схлопнуть 3+ повторов -> 2
+    s = re.sub(r'(.)\1{2,}', r'\1\1', s, flags=re.UNICODE)
+    # оставить только буквы
+    s = re.sub(r'[^a-zа-яё]', '', s, flags=re.UNICODE)
+    return s
+
+
+def _variants(s: str) -> list:
+    """Возвращает все варианты нормализации строки."""
+    out = set()
+    base = _normalize(s)
+    out.add(base)
+    # убрать ВСЕ повторы
+    out.add(re.sub(r'(.)\1+', r'\1', base, flags=re.UNICODE))
+    # транслит lat->cyr
+    out.add(base.translate(_TR_LAT2CYR))
+    # без пробелов
+    out.add(_normalize(re.sub(r'\s+', '', s.lower())))
+    return [v for v in out if v]
+
+
+def _ngrams(text: str, n: int) -> set:
     if len(text) < n:
-        return {text}
-    return {text[i:i+n] for i in range(len(text) - n + 1)}
+        return {text} if text else set()
+    return {text[i:i + n] for i in range(len(text) - n + 1)}
 
+
+# ──────────────────────────────────────────────────────────
+#  Результат предсказания
+# ──────────────────────────────────────────────────────────
+
+@dataclass
+class AIPrediction:
+    label: str          # 'ok' | 'mat' | 'osk' | 'sus'
+    confidence: float
+    matched: str = ''   # что именно совпало
+
+
+# ──────────────────────────────────────────────────────────
+#  AIService
+# ──────────────────────────────────────────────────────────
 
 class AIService:
-    """
-    Многоуровневый локальный ИИ-фильтр с поддержкой:
-    - нормализации (транслит, l33t, дубли букв, unicode)
-    - n-граммного сравнения
-    - подстрочного поиска с морфологией
-    - накопленного обучения
-    - потокобезопасной обработки очереди
-    """
+    LABELS = ('mat', 'osk', 'sus', 'ok')
+    THRESHOLD = 0.58    # минимальный скор для срабатывания
 
     def __init__(self):
-        self._q_in  = queue.Queue()
-        self._q_out = queue.Queue()
-        self._stop  = threading.Event()
-        self._mem   = {"mat": [], "osk": [], "sus": []}  # [(original, normalized)]
-        self._lock  = threading.Lock()
+        self._q_in   = queue.Queue()
+        self._q_out  = queue.Queue()
+        self._stop   = threading.Event()
+        self._lock   = threading.Lock()
+        self._mem    = {lbl: [] for lbl in self.LABELS}
 
-        self.dataset_path = self._dataset_path()
+        self.dataset_path = self._find_dataset()
         self.dataset_path.parent.mkdir(parents=True, exist_ok=True)
         if not self.dataset_path.exists():
-            self.dataset_path.write_text("label;text\n", encoding="utf-8")
+            self.dataset_path.write_text('label;text\n', encoding='utf-8')
 
-        self._load_mem()
+        self._load_dataset()
 
         self._t = threading.Thread(target=self._worker, daemon=True)
         self._t.start()
 
-    def stop(self):
-        self._stop.set()
+    # ── путь к датасету ──────────────────────────────────────
 
-    # ──────────────────────────────────────────────
-    # Пути
-    # ──────────────────────────────────────────────
-    def _dataset_path(self) -> Path:
-        base = Path(getattr(sys, "executable", __file__)).resolve().parent
-        if base.name == "ai":
+    def _find_dataset(self) -> Path:
+        base = Path(getattr(sys, 'executable', __file__)).resolve().parent
+        if base.name == 'ai':
             base = base.parent
-        return base / "data" / "dataset.csv"
+        return base / 'data' / 'dataset.csv'
 
-    # ──────────────────────────────────────────────
-    # Нормализация — сердце системы
-    # ──────────────────────────────────────────────
-    def normalize(self, s: str) -> str:
-        """
-        Полная нормализация строки для максимального обнаружения обходов:
-        1. unicode нормализация
-        2. нижний регистр
-        3. удаление диакритики
-        4. замена визуально похожих символов
-        5. l33tspeak → буквы
-        6. транслит латиница → кириллица (опционально)
-        7. удаление дублей (аааа → а)
-        8. удаление небуквенных символов
-        """
-        if not s:
-            return ""
+    # ── загрузка / перезагрузка ──────────────────────────────
 
-        # 1. Unicode NFKC (заменяет ＦＵＬＬwidth и т.д.)
-        s = unicodedata.normalize("NFKC", s)
-
-        # 2. Нижний регистр
-        s = s.lower()
-
-        # 3. Убираем диакритику (é → e)
-        s = "".join(
-            c for c in unicodedata.normalize("NFD", s)
-            if unicodedata.category(c) != "Mn"
-        )
-
-        # 4. Lookalike-символы
-        s = s.translate(LOOKALIKE_TABLE)
-
-        # 5. l33tspeak
-        s = s.translate(LEET_TABLE)
-
-        # 6. Убираем пробелы и разделители (п и з д а → пизда)
-        s = re.sub(r"[\s\-_.,!?*+=/\\|<>{}()\[\]\"'`~^]+", "", s)
-
-        # 7. Убираем повторы букв (пиииздааа → пизда, fuuuck → fuk)
-        s = re.sub(r"(.)\1{2,}", r"\1\1", s, flags=re.UNICODE)
-
-        # 8. Оставляем только буквы и цифры
-        s = re.sub(r"[^a-zа-яё0-9]", "", s, flags=re.UNICODE)
-
-        return s
-
-    def normalize_deep(self, s: str) -> list[str]:
-        """
-        Возвращает несколько вариантов нормализации для максимального покрытия.
-        Например: "f_u_c_k" → ["fuck", "фук", ...]
-        """
-        variants = set()
-
-        base = self.normalize(s)
-        variants.add(base)
-
-        # Вариант с транслитом (латиница → кириллица)
-        translit = base.translate(TRANSLIT_TABLE)
-        variants.add(translit)
-
-        # Убрать все пробелы из оригинала и нормализовать
-        s2 = re.sub(r"\s+", "", s.lower())
-        variants.add(self.normalize(s2))
-
-        # Максимальное удаление повторов (пиизда → пизда)
-        single = re.sub(r"(.)\1+", r"\1", base, flags=re.UNICODE)
-        variants.add(single)
-
-        return [v for v in variants if v]
-
-    # ──────────────────────────────────────────────
-    # Загрузка датасета
-    # ──────────────────────────────────────────────
-    def _load_mem(self):
+    def _load_dataset(self) -> int:
+        """Загружает датасет. Возвращает количество загруженных примеров."""
         try:
-            # Пробуем все кодировки
-            text = None
-            for enc in ("utf-8-sig", "utf-8", "cp1251", "cp866", "latin-1"):
-                try:
-                    text = self.dataset_path.read_text(encoding=enc, errors="strict")
-                    break
-                except (UnicodeDecodeError, LookupError):
-                    continue
-            if text is None:
-                text = self.dataset_path.read_text(encoding="utf-8", errors="ignore")
-
+            text = _read_file(self.dataset_path)
             lines = text.splitlines()
+
+            new_mem = {lbl: [] for lbl in self.LABELS}
             loaded = 0
-            for line in lines[1:]:
-                line = line.strip()
+
+            for raw in lines[1:]:
+                line = raw.strip()
                 if not line:
                     continue
-                # Автоопределение разделителя: ; или ,
-                if ";" in line:
-                    sep = ";"
-                elif "," in line:
-                    sep = ","
-                else:
+                # определяем разделитель
+                sep = ';' if ';' in line else (',' if ',' in line else None)
+                if sep is None:
                     continue
                 parts = line.split(sep, 1)
                 if len(parts) < 2:
                     continue
-                label, raw_text = parts[0].strip(), parts[1].strip()
-                if not label or not raw_text or label not in self._mem:
+                lbl = parts[0].strip().lower()
+                txt = parts[1].strip()
+                if not lbl or not txt or lbl not in new_mem:
                     continue
-                norm = self.normalize(raw_text)
+                norm = _normalize(txt)
                 if norm:
-                    with self._lock:
-                        self._mem[label].append((raw_text.lower(), norm))
+                    new_mem[lbl].append((txt.lower(), norm))
                     loaded += 1
-            print(f"[AIService] Загружено {loaded} примеров из dataset")
+
+            with self._lock:
+                self._mem = new_mem
+
+            print(
+                f'[AIService] Загружено {loaded}: '
+                f'mat={len(new_mem["mat"])} osk={len(new_mem["osk"])} '
+                f'sus={len(new_mem["sus"])} ok={len(new_mem["ok"])}'
+            )
+            return loaded
+
         except Exception as e:
-            print(f"[AIService] Ошибка загрузки dataset: {e}")
+            print(f'[AIService] Ошибка загрузки: {e}')
+            return 0
+
+    def reload(self) -> int:
+        """Перезагрузить датасет с диска."""
+        return self._load_dataset()
+
+    # ── управление примерами ─────────────────────────────────
 
     def add_example(self, label: str, text: str):
-        label = (label or "").strip()
-        if label not in ("ok", "mat", "osk", "sus"):
-            raise ValueError("Неверная метка")
-        text = (text or "").strip()
+        label = (label or '').strip().lower()
+        if label not in self._mem:
+            raise ValueError(f'Неверная метка: {label}')
+        text = (text or '').strip()
         if not text:
-            raise ValueError("Пустой текст")
+            raise ValueError('Пустой текст')
+        norm = _normalize(text)
+        if not norm:
+            raise ValueError('Текст после нормализации пустой')
+        # записать в файл
+        with open(self.dataset_path, 'a', encoding='utf-8', newline='') as f:
+            f.write(f'{label};{text}\n')
+        # добавить в память
+        with self._lock:
+            self._mem[label].append((text.lower(), norm))
 
-        with open(self.dataset_path, "a", encoding="utf-8", errors="ignore") as f:
-            f.write(f"{label};{text}\n")
+    def remove_example(self, label: str, original_text: str) -> bool:
+        """Удалить пример из памяти и перезаписать файл."""
+        label = (label or '').strip().lower()
+        orig  = (original_text or '').strip().lower()
+        with self._lock:
+            before = len(self._mem.get(label, []))
+            self._mem[label] = [(o, n) for o, n in self._mem[label] if o != orig]
+            removed = len(self._mem[label]) < before
+        if removed:
+            self._save_dataset()
+        return removed
 
-        norm = self.normalize(text)
-        if norm and label in self._mem:
+    def get_stats(self) -> dict:
+        with self._lock:
+            return {lbl: len(self._mem[lbl]) for lbl in self.LABELS}
+
+    def get_examples(self, label: str, limit: int = 300) -> list:
+        label = (label or '').strip().lower()
+        with self._lock:
+            return list(self._mem.get(label, []))[-limit:]
+
+    def _save_dataset(self):
+        try:
+            rows = ['label;text']
             with self._lock:
-                self._mem[label].append((text.lower(), norm))
+                for lbl in ('mat', 'osk', 'sus', 'ok'):
+                    for orig, _ in self._mem[lbl]:
+                        rows.append(f'{lbl};{orig}')
+            self.dataset_path.write_text('\n'.join(rows) + '\n', encoding='utf-8')
+        except Exception as e:
+            print(f'[AIService] Ошибка сохранения: {e}')
 
-    # ──────────────────────────────────────────────
-    # Сравнение
-    # ──────────────────────────────────────────────
-    def _score(self, query_norm: str, example_norm: str) -> float:
-        """Многоуровневое сравнение двух нормализованных строк"""
-        if not query_norm or not example_norm:
+    # ── скоринг ──────────────────────────────────────────────
+
+    def _score(self, q: str, ex: str) -> float:
+        """Нечёткое сравнение двух нормализованных строк, 0..1."""
+        if not q or not ex:
             return 0.0
-
-        # Прямое совпадение
-        if query_norm == example_norm:
+        if q == ex:
             return 1.0
-
-        # Вхождение (одно в другое)
-        if example_norm in query_norm or query_norm in example_norm:
-            # Вес зависит от соотношения длин
-            ratio = min(len(example_norm), len(query_norm)) / max(len(example_norm), len(query_norm))
-            return 0.85 + 0.15 * ratio
-
-        # N-граммное сходство (trigrams)
-        if len(example_norm) >= 3 and len(query_norm) >= 3:
-            eg = _make_ngrams(example_norm, 3)
-            qg = _make_ngrams(query_norm, 3)
-            if eg and qg:
-                intersection = len(eg & qg)
-                union = len(eg | qg)
-                ng_score = intersection / union if union else 0.0
-            else:
-                ng_score = 0.0
-        else:
-            ng_score = 0.0
-
+        # прямое вхождение
+        if ex in q:
+            return 0.82 + 0.16 * (len(ex) / len(q))
+        if q in ex:
+            return 0.75 + 0.15 * (len(q) / len(ex))
+        # trigrams
+        tg = 0.0
+        if len(q) >= 3 and len(ex) >= 3:
+            qg = _ngrams(q, 3)
+            eg = _ngrams(ex, 3)
+            u = len(qg | eg)
+            tg = len(qg & eg) / u if u else 0.0
+        # bigrams
+        bg = 0.0
+        if len(q) >= 2 and len(ex) >= 2:
+            qb = _ngrams(q, 2)
+            eb = _ngrams(ex, 2)
+            u2 = len(qb | eb)
+            bg = len(qb & eb) / u2 if u2 else 0.0
         # SequenceMatcher
-        sm_score = SequenceMatcher(None, query_norm, example_norm).ratio()
+        sm = SequenceMatcher(None, q, ex, autojunk=False).ratio()
+        return max(tg * 1.05, bg * 0.9, sm)
 
-        return max(ng_score * 1.1, sm_score)
+    # ── предсказание ─────────────────────────────────────────
 
-    def _predict_one(self, text: str) -> AIPrediction:
-        """Предсказание для одного сообщения"""
+    def predict(self, text: str) -> AIPrediction:
         if not text or not text.strip():
-            return AIPrediction("ok", 1.0)
+            return AIPrediction('ok', 1.0)
 
-        # Получаем все варианты нормализации
-        variants = self.normalize_deep(text)
+        text_low = text.lower()
+        vars_    = _variants(text)
 
-        best_label = "ok"
+        best_label = 'ok'
         best_score = 0.0
+        best_match = ''
 
         with self._lock:
-            mem_snapshot = {
-                lbl: list(self._mem[lbl][-600:])
-                for lbl in ("mat", "osk", "sus")
-            }
+            snap = {lbl: list(self._mem[lbl][-1000:])
+                    for lbl in ('mat', 'osk', 'sus')}
 
-        for label, examples in mem_snapshot.items():
-            for (orig, ex_norm) in examples:
-                if not ex_norm:
+        for label, examples in snap.items():
+            for orig, ex_norm in examples:
+                # 1. Точное вхождение оригинала в сообщение
+                if orig and orig in text_low:
+                    s = 0.97
+                    if s > best_score:
+                        best_score, best_label, best_match = s, label, orig
                     continue
+                # 2. Нормализованное сравнение
+                for var in vars_:
+                    s = self._score(var, ex_norm)
+                    if s > best_score:
+                        best_score, best_label, best_match = s, label, orig
 
-                # Проверяем все варианты нормализации запроса
-                for var in variants:
-                    score = self._score(var, ex_norm)
-                    if score > best_score:
-                        best_score = score
-                        best_label = label
+        if best_score < self.THRESHOLD:
+            return AIPrediction('ok', 1.0)
+        return AIPrediction(best_label, round(min(best_score, 1.0), 3), best_match)
 
-                # Также проверяем оригинальный текст (без нормализации)
-                if orig and orig in text.lower():
-                    if 0.95 > best_score:
-                        best_score = 0.95
-                        best_label = label
+    # ── асинхронный API ──────────────────────────────────────
 
-        # Порог отсечения
-        if best_label == "ok" or best_score < 0.55:
-            return AIPrediction("ok", 1.0)
-
-        return AIPrediction(best_label, float(min(best_score, 1.0)))
-
-    # ──────────────────────────────────────────────
-    # Публичный API
-    # ──────────────────────────────────────────────
     def predict_async(self, msg_id: str, text: str):
         self._q_in.put((msg_id, text))
 
@@ -331,8 +320,10 @@ class AIService:
             except queue.Empty:
                 continue
             try:
-                pred = self._predict_one(text)
-                self._q_out.put((msg_id, pred))
+                self._q_out.put((msg_id, self.predict(text)))
             except Exception as e:
-                print(f"[AIService] Ошибка в worker: {e}")
-                self._q_out.put((msg_id, AIPrediction("ok", 1.0)))
+                print(f'[AIService] worker error: {e}')
+                self._q_out.put((msg_id, AIPrediction('ok', 1.0)))
+
+    def stop(self):
+        self._stop.set()
